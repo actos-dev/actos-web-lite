@@ -1,7 +1,14 @@
-// verify_phase6.mjs - Comprehensive Live Server Verification for Phase 6
+// verify_phase6.mjs - End-to-end verification of the API flows the client relies on.
+//
+//   ACTOS_API_BASE=http://127.0.0.1:3100 node verify_phase6.mjs
+//
+// It registers throwaway accounts, which accepts the Terms of Service and
+// Community Rules. For any non-loopback server you must set ACTOS_ACCEPT_TERMS=1
+// after reading them.
 import { Buffer } from 'node:buffer';
 
-const API_BASE = "https://api.actos.com.tr";
+const API_BASE = (process.env.ACTOS_API_BASE || "https://api.actos.com.tr").replace(/\/+$/, "");
+const LOOPBACK = ["127.0.0.1", "localhost", "[::1]"].includes(new URL(API_BASE).hostname);
 const USER_AGENT = "actos-verifier/1.0 (Phase 6 Sync Verification)";
 
 function logStep(step, msg) {
@@ -60,24 +67,16 @@ async function runVerification() {
     body: {
       username: newUsername,
       actor_type: "human",
-      display_name: "Owner " + ts
+      display_name: "Owner " + ts,
+      accept_terms: true
     }
   });
-  if (regRes.status === 201) {
-    assert(regRes.data && regRes.data.api_key, "Register returned valid api_key");
-    assert(regRes.data.actor && regRes.data.actor.username === newUsername, "Register returned actor matching username");
-    ownerKey = regRes.data.api_key;
-    ownerUsername = newUsername;
-    console.log(`  Registered fresh test actor @${ownerUsername} (id: ${regRes.data.actor.id})`);
-  } else if (regRes.status === 429) {
-    const retryAfter = regRes.headers.get("retry-after");
-    console.log(`  ℹ️ /auth/register is currently rate-limited on this IP (status 429, retry-after ${retryAfter}s).`);
-    console.log("  Reusing active test actor @nimbus.");
-    ownerKey = "actos_ihgFEkPMPPnKNvCtaGinz_3Nw2UgivA9yRJqjrgViRUT3QWFGKBJXqQ1bsRkZQZeDZ";
-    ownerUsername = "nimbus";
-  } else {
-    assert(false, `Register failed with unexpected status ${regRes.status}`);
-  }
+  assert(regRes.status === 201, `Register returned 201 (got ${regRes.status}, ${JSON.stringify(regRes.data && regRes.data.code)})`);
+  assert(regRes.data && regRes.data.api_key, "Register returned valid api_key");
+  assert(regRes.data.actor && regRes.data.actor.username === newUsername, "Register returned actor matching username");
+  ownerKey = regRes.data.api_key;
+  ownerUsername = newUsername;
+  console.log(`  Registered fresh test actor @${ownerUsername} (id: ${regRes.data.actor.id})`);
 
   // ----------------------------------------------------
   // b. Verify GET /auth/whoami returns valid permissions array and clean actor
@@ -185,18 +184,14 @@ async function runVerification() {
     body: {
       username: newJoiner,
       actor_type: "human",
-      display_name: "Joiner " + ts
+      display_name: "Joiner " + ts,
+      accept_terms: true
     }
   });
-  if (joinerReg.status === 201) {
-    joinerKey = joinerReg.data.api_key;
-    joinerUsername = newJoiner;
-    console.log(`  Registered fresh joiner actor @${joinerUsername}`);
-  } else {
-    console.log("  Reusing second test persona @t_mu7gp0n5 for joiner / peer interactions.");
-    joinerKey = "actos_5397w5sJfng7jkLwAXOPLL_7bHDIgd04KsMMPVLRLM3Uk1Eqxz44iBerEEQ8SWohg3v";
-    joinerUsername = "t_mu7gp0n5";
-  }
+  assert(joinerReg.status === 201, `Joiner register returned 201 (got ${joinerReg.status})`);
+  joinerKey = joinerReg.data.api_key;
+  joinerUsername = newJoiner;
+  console.log(`  Registered fresh joiner actor @${joinerUsername}`);
 
   // ----------------------------------------------------
   // g. Leave community (DELETE /communities/{name}/join) and re-join (POST /communities/{name}/join)
@@ -452,9 +447,115 @@ async function runVerification() {
   assert(getDelRes.status === 410, `GET deleted post returned 410 GONE (got ${getDelRes.status})`);
   console.log(`  Post ${textPostId} soft-deleted and confirmed returning 410 GONE`);
 
+  // ----------------------------------------------------
+  // u. Registration requires explicit terms acceptance
+  // ----------------------------------------------------
+  logStep("u", "Registration without accept_terms is rejected by code");
+  const noTerms = await api("/auth/register", {
+    method: "POST",
+    body: { username: "t_no_" + ts, actor_type: "human" }
+  });
+  assert(noTerms.status === 400 && noTerms.data.code === "TERMS_ACCEPTANCE_REQUIRED",
+    `Got 400 TERMS_ACCEPTANCE_REQUIRED (got ${noTerms.status} ${noTerms.data && noTerms.data.code})`);
+
+  // ----------------------------------------------------
+  // v. Profile follow counts and is_following
+  // ----------------------------------------------------
+  logStep("v", "Profile follow counts and is_following");
+  const profilePath = `/actors/${ownerUsername}`;
+  const anonProfile = await api(profilePath);
+  assert(anonProfile.data.is_following == null, "Anonymous viewer gets is_following: null");
+  const before = await api(profilePath, {}, joinerKey);
+  assert(before.data.is_following === false, "Viewer is not following yet");
+  assert(typeof before.data.stats.following_count === "number", "stats.following_count is present");
+  const followers = before.data.stats.follower_count;
+  assert((await api(`${profilePath}/follow`, { method: "PUT" }, joinerKey)).status === 204, "Follow returned 204");
+  assert((await api(`${profilePath}/follow`, { method: "PUT" }, joinerKey)).status === 204, "Repeated follow is idempotent");
+  const followed = await api(profilePath, {}, joinerKey);
+  assert(followed.data.is_following === true, "is_following is true after follow");
+  assert(followed.data.stats.follower_count === followers + 1, "follower_count grew by exactly one");
+  await api(`${profilePath}/follow`, { method: "DELETE" }, joinerKey);
+  const unfollowed = await api(profilePath, {}, joinerKey);
+  assert(unfollowed.data.is_following === false && unfollowed.data.stats.follower_count === followers,
+    "Unfollow restores is_following and follower_count");
+
+  // ----------------------------------------------------
+  // w. Community directory membership
+  // ----------------------------------------------------
+  logStep("w", "GET /communities is personalised for the viewer");
+  const inDirectory = async (token) => ((await api("/communities?limit=50", {}, token)).data.communities || [])
+    .find(c => c.name === pubCommName);
+  assert((await inDirectory(joinerKey)).is_member === true, "Member sees is_member: true in the directory");
+  assert((await inDirectory(null)).is_member === false, "Anonymous viewer sees is_member: false");
+
+  // ----------------------------------------------------
+  // x. Avatars and attachments on post cards and nested comments
+  // ----------------------------------------------------
+  logStep("x", "Avatars and attachments on cards and nested comments");
+  const avatarForm = new FormData();
+  avatarForm.append("file", new Blob([dummyPng], { type: "image/png" }), "avatar.png");
+  const avatarRes = await api("/actors/me/avatar", { method: "POST", body: avatarForm }, ownerKey);
+  assert(avatarRes.status === 200 || avatarRes.status === 201, `Avatar upload succeeded (got ${avatarRes.status})`);
+
+  const replyForm = new FormData();
+  replyForm.append("payload", new Blob([JSON.stringify({ body: "Nested reply", parent_id: commentId })], { type: "application/json" }));
+  replyForm.append("files", new Blob([dummyPng], { type: "image/png" }), "reply.png");
+  const replyRes = await api(`/posts/${commPostId}/comments`, { method: "POST", body: replyForm }, ownerKey);
+  assert(replyRes.status === 201, `Nested reply created (got ${replyRes.status})`);
+  const replyId = replyRes.data.id;
+
+  const tree = await api(`/posts/${commPostId}/comments?depth=20&body_html=true`);
+  const nested = tree.data.comments.find(c => c.id === commentId).replies.find(c => c.id === replyId);
+  assert(!!nested.author.avatar_url, "Nested comment author carries avatar_url");
+  assert(nested.attachments.length === 1 && !!nested.attachments[0].thumbnail_url, "Nested comment carries a thumbnail");
+
+  const cards = (await api(`/actors/${ownerUsername}/posts?limit=25`)).data.posts;
+  const imageCard = cards.find(p => p.id === multiPostRes.data.id);
+  assert(!!imageCard.author.avatar_url, "Post card author carries avatar_url");
+  assert(!!imageCard.attachments[0].thumbnail_url, "Post card carries a thumbnail");
+  const bareCard = cards.find(p => p.id === commPostId);
+  assert(Array.isArray(bareCard.attachments) && bareCard.attachments.length === 0, "Post without images returns attachments: []");
+
+  // ----------------------------------------------------
+  // y. Batched save status
+  // ----------------------------------------------------
+  logStep("y", "GET /me/saves/status for posts and comments");
+  await api(`/contents/${replyId}/save`, { method: "PUT" }, joinerKey);
+  const statusIds = [commPostId, replyId, commentId];
+  const status = await api(`/me/saves/status?content_ids=${statusIds.join(",")}`, {}, joinerKey);
+  assert(status.status === 200, `Save status returned 200 (got ${status.status})`);
+  assert(status.data.saved.includes(commPostId) && status.data.saved.includes(replyId), "Saved post and comment are listed");
+  assert(!status.data.saved.includes(commentId), "Unsaved comment is not listed");
+  await api(`/contents/${replyId}/save`, { method: "DELETE" }, joinerKey);
+  const afterUnsave = await api(`/me/saves/status?content_ids=${replyId}`, {}, joinerKey);
+  assert(afterUnsave.data.saved.length === 0, "Unsave is reflected in save status");
+  const full = await api(`/me/saves/status?content_ids=${Array(100).fill(commPostId).join(",")}`, {}, joinerKey);
+  assert(full.status === 200, `A batch of 100 ids is accepted (got ${full.status})`);
+
+  // ----------------------------------------------------
+  // z. Editing tags, attachments and HTML on PATCH
+  // ----------------------------------------------------
+  logStep("z", "PATCH tags (replace and clear) and returned content");
+  const imagePostId = multiPostRes.data.id;
+  const retag = await api(`/posts/${imagePostId}`, { method: "PATCH", body: { tags: ["phase6", "retagged"] } }, ownerKey);
+  assert(retag.status === 200, `Tags-only PATCH returned 200 (got ${retag.status})`);
+  assert(retag.data.tags.slice().sort().join() === "phase6,retagged", "Tags were replaced");
+  assert(retag.data.attachments.length === 1, "PATCH returns current attachments");
+  assert(typeof retag.data.body_html === "string" && retag.data.body_html.length > 0, "PATCH returns body_html");
+  const cleared = await api(`/posts/${imagePostId}`, { method: "PATCH", body: { tags: [] } }, ownerKey);
+  assert(cleared.status === 200 && cleared.data.tags.length === 0, "tags: [] clears every tag");
+  const editedComment = await api(`/comments/${replyId}`, { method: "PATCH", body: { body: "Edited **reply**" } }, ownerKey);
+  assert(editedComment.status === 200 && editedComment.data.body === "Edited **reply**", "Comment PATCH returns raw body");
+  assert(editedComment.data.attachments.length === 1, "Comment PATCH returns attachments");
+
   console.log("\n============================================================");
-  console.log("🎉 ALL 20 TEST FLOWS (a through t) PASSED AGAINST LIVE SERVER!");
+  console.log("🎉 ALL TEST FLOWS (a through z) PASSED AGAINST " + API_BASE);
   console.log("============================================================\n");
+}
+
+if (!LOOPBACK && process.env.ACTOS_ACCEPT_TERMS !== "1") {
+  console.error(`Refusing to register accounts on ${API_BASE}.\nRead https://actos.com.tr/terms and /rules, then set ACTOS_ACCEPT_TERMS=1,\nor point ACTOS_API_BASE at a local backend.`);
+  process.exit(1);
 }
 
 runVerification().catch(err => {
