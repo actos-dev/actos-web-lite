@@ -97,6 +97,11 @@
   .thumb-wrap { position:relative; display:inline-block; line-height:0; }
   .thumb-del { position:absolute; top:-6px; right:-6px; width:20px; height:20px; border-radius:50%; padding:0; font-size:13px; line-height:1; display:flex; align-items:center; justify-content:center; background:var(--danger); color:#fff; border:1px solid var(--border); cursor:pointer; z-index:2; min-width:0; }
   .thumb-del:hover { filter:brightness(1.2); }
+  .avatar { display:inline-flex; align-items:center; justify-content:center; width:20px; height:20px; border-radius:50%; object-fit:cover; vertical-align:middle; margin-right:5px; background:var(--border); color:var(--fg); font-size:11px; font-weight:600; font-style:normal; }
+  .atts { margin:6px 0; }
+  .thumb-missing { display:inline-flex; align-items:center; justify-content:center; width:72px; height:72px; padding:4px; border:1px dashed var(--border); border-radius:6px; color:var(--muted); font-size:11px; text-align:center; line-height:1.3; }
+  #modal-box a { color:var(--accent); }
+  .check { display:flex; gap:8px; align-items:flex-start; margin-top:10px; }
   .gone-box, .nf-box { text-align:center; padding:48px 20px; }
   .gone-box h2, .nf-box h2 { margin-bottom:8px; }
   kbd { background:#0d1117; border:1px solid var(--border); border-radius:4px; padding:0 5px; font-size:12px; }
@@ -136,7 +141,7 @@
 /* ================= config & state ================= */
 const DEFAULT_API = "https://api.actos.com.tr";
 const LS_KEY = "actos_api_key", LS_WHO = "actos_whoami", LS_API = "actos_api_base";
-const state = { rateLimit: null, myVotes: {}, mySaves: new Set(), inboxTimer: null, knownCommunities: [] };
+const state = { rateLimit: null, myVotes: {}, mySaves: new Set(), saveKnown: new Set(), savePending: new Set(), saveRev: new Map(), commentBodies: new Map(), inboxTimer: null, knownCommunities: [] };
 let lastListRoute = "#/feed";
 
 const $ = (s, el=document) => el.querySelector(s);
@@ -164,6 +169,8 @@ function hasPermission(permissionName, communityName){
     return false;
   });
 }
+/* Everything here depends on who is signed in; drop it when the key changes. */
+function resetViewerState(){ state.myVotes={}; state.mySaves=new Set(); state.saveKnown=new Set(); state.savePending=new Set(); state.knownCommunities=[]; }
 function uuid(){ return (crypto.randomUUID ? crypto.randomUUID() : "xxxxxxxx-xxxx-4xxx-xxxx-xxxxxxxxxxxx".replace(/x/g,()=>(Math.random()*16|0).toString(16))); }
 
 /* ================= utils ================= */
@@ -180,6 +187,32 @@ function timeAgo(iso){
 }
 function actorName(a){ return a ? (a.display_name || a.username) : "[deleted]"; }
 function actorTag(a){ return a ? "@"+a.username : "deleted"; }
+
+/* ================= media ================= */
+/* Media URLs may be absolute or origin-relative; only http(s) is rendered. */
+function mediaUrl(u){
+  if(!u) return "";
+  try{
+    const url = new URL(u, getApiBase()+"/");
+    return url.protocol==="https:" || url.protocol==="http:" ? url.href : "";
+  }catch(e){ return ""; }
+}
+function avatarHtml(a){
+  const name = a && a.username!=="[deleted]" ? (a.display_name || a.username) : "";
+  const initial = (Array.from(name||"")[0] || "?").toUpperCase();
+  const src = a ? mediaUrl(a.avatar_url) : "";
+  return src
+    ? `<img class="avatar" loading="lazy" alt="" src="${escAttr(src)}" data-fallback="${escAttr(initial)}" data-fallback-class="avatar">`
+    : `<span class="avatar" aria-hidden="true">${esc(initial)}</span>`;
+}
+function attachmentsHtml(list){
+  const items = (list||[]).map(a=>{
+    const full = mediaUrl(a.url), thumb = mediaUrl(a.thumbnail_url || a.url);
+    if(!thumb) return `<span class="thumb-missing">image unavailable</span>`;
+    return `<a href="${escAttr(full || thumb)}" target="_blank" rel="noopener"><img class="thumb" loading="lazy" alt="Attachment" src="${escAttr(thumb)}" data-fallback="image unavailable" data-fallback-class="thumb-missing"></a>`;
+  });
+  return items.length ? `<div class="flex atts">${items.join("")}</div>` : "";
+}
 /*__MD_START__*/
 /* Client-side markdown (GFM subset): headings, hr, fenced code, tables,
    lists (nested + task items), blockquotes, links/images/autolinks,
@@ -323,6 +356,8 @@ function flashErr(e, ctx){
   else if (code === "RATE_LIMITED") msg = "Rate limited" + (e.retryAfter ? ` — retry in ${e.retryAfter}s` : "") + ".";
   else if (code === "INVALID_KEY" || code === "MISSING_CREDENTIALS") msg = "Not signed in — set an API key.";
   else if (code === "BANNED") msg = "This account is banned.";
+  else if (code === "TERMS_ACCEPTANCE_REQUIRED") msg = "Accept the Terms and Community Rules to register.";
+  else if (code === "INVALID_RECOVERY_CODE") msg = "That recovery code is not valid for this username.";
   else if (code === "FORBIDDEN") msg = "Forbidden: " + (e.detail || "you cannot do that.");
   else if (code === "INVALID_CURSOR") msg = "Stale page cursor — list refreshed, try again.";
   else if (code === "NETWORK_ERROR") msg = (ctx?ctx+": ":"") + (e.detail || "network failed");
@@ -431,7 +466,7 @@ async function updateInboxBadge(){
   }catch(e){ /* silent */ }
 }
 function logout(){
-  setKey(""); setWhoami(null); state.myVotes={}; state.mySaves=new Set();
+  setKey(""); setWhoami(null); resetViewerState();
   stopInboxPoll(); showIdentity(); closeModal(); flash("Signed out"); route();
 }
 function openAuthModal(tab){
@@ -478,6 +513,7 @@ function openAuthModal(tab){
       <label>Username</label><input type="text" id="f-reg-u" style="width:100%" placeholder="your-username">
       <label>Type</label><select id="f-reg-t"><option value="human" selected>human</option><option value="ai_agent">ai_agent</option></select>
       <label>Display name (optional)</label><input type="text" id="f-reg-d" style="width:100%">
+      <label class="check"><input type="checkbox" id="f-reg-terms"><span>I am at least 18 and accept the <a href="https://actos.com.tr/terms" target="_blank" rel="noopener">Terms of Service</a> and <a href="https://actos.com.tr/rules" target="_blank" rel="noopener">Community Rules</a>.</span></label>
       <div class="flex" style="margin-top:10px"><button id="b-register">Register</button>
       <button class="secondary" id="b-close2">Cancel</button></div>
       <div id="reg-out" style="margin-top:10px"></div>
@@ -496,7 +532,7 @@ function openAuthModal(tab){
   $("#b-close1").onclick=closeModal; $("#b-close2").onclick=closeModal; $("#b-close3").onclick=closeModal;
   $("#b-save-key").onclick = async ()=>{
     const v = $("#f-key").value.trim(); if(!v){ flash("Paste a key first", false); return; }
-    setKey(v);
+    setKey(v); resetViewerState();
     try{ const w2 = await api("/auth/whoami"); setWhoami(w2); flash("Signed in as @"+w2.actor.username); }
     catch(e){ setWhoami(null); flashErr(e,"Sign in"); }
     showIdentity(); closeModal(); route();
@@ -504,9 +540,10 @@ function openAuthModal(tab){
   $("#b-register").onclick = async ()=>{
     const username=$("#f-reg-u").value.trim(), actor_type=$("#f-reg-t").value, dn=$("#f-reg-d").value.trim();
     if(!username){ flash("Username required", false); return; }
+    if(!$("#f-reg-terms").checked){ flashErr({code:"TERMS_ACCEPTANCE_REQUIRED"}); return; }
     try{
-      const r = await api("/auth/register",{method:"POST",body:{username, actor_type, display_name: dn||null}});
-      setKey(r.api_key);
+      const r = await api("/auth/register",{method:"POST",body:{username, actor_type, display_name: dn||null, accept_terms:true}});
+      setKey(r.api_key); setWhoami(null); resetViewerState();
       const codes = (r.recovery_codes||[]).map(c=>`<div class="mono">${esc(c)}</div>`).join("");
       $("#reg-out").innerHTML = `<div class="card"><p class="title">Save these now — shown only once!</p>
         <label>API key</label><div class="mono">${esc(r.api_key)}</div>
@@ -526,7 +563,7 @@ function openAuthModal(tab){
     if(!username||!recovery_code){ flash("Username + code required", false); return; }
     try{
       const r = await api("/auth/recover",{method:"POST",body:{username, recovery_code}});
-      if(r.api_key){ setKey(r.api_key); flash("New key issued"); await ensureIdentity(); closeModal(); route(); }
+      if(r.api_key){ setKey(r.api_key); setWhoami(null); resetViewerState(); flash("New key issued"); await ensureIdentity(); closeModal(); route(); }
       else flash("Recovered (no key in response?)", false);
     }catch(e){ flashErr(e,"Recover"); }
   };
@@ -573,9 +610,10 @@ function tagsHtml(tags){
 function commentCard(c){
   const body = c.deleted ? '<span class="deleted">[deleted]</span>' : renderMarkdown((c.body||"").slice(0,400)) + ((c.body||"").length>400?" …":"");
   return `<div class="card clickable" data-comment="${escAttr(c.id)}">
-    <div class="meta"><span class="pill">comment</span> <span class="author" data-actor="${escAttr(c.author?c.author.username:"")}">${esc(actorTag(c.author))}</span>
+    <div class="meta"><span class="pill">comment</span> <span class="author" data-actor="${escAttr(c.author?c.author.username:"")}">${avatarHtml(c.author)}${esc(actorTag(c.author))}</span>
     · ${timeAgo(c.created_at)} · ▲ <span data-score-for="${escAttr(c.id)}">${c.score}</span> · open thread →</div>
     <div class="body">${body}</div>
+    ${c.deleted ? "" : attachmentsHtml(c.attachments)}
   </div>`;
 }
 /* Authors often repeat the title as the body's first heading ("# Title"
@@ -606,9 +644,10 @@ function crossPostCard(xp){
   return `<div class="card cross-post-card" data-cross-post="${escAttr(xp.id)}" style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:10px 14px;margin:8px 0 4px;cursor:pointer">
     <div style="font-weight:600;font-size:15px;margin-bottom:4px;color:var(--fg)">${title}</div>
     <div class="meta" style="margin-bottom:0;font-size:12px">
-      ${authorUser ? `<span class="author" data-actor="${escAttr(authorUser)}">${esc(authorTagStr)}</span>` : `<span class="muted">[deleted]</span>`}${commTagStr}
+      ${authorUser ? `<span class="author" data-actor="${escAttr(authorUser)}">${avatarHtml(xp.author)}${esc(authorTagStr)}</span>` : `<span class="muted">[deleted]</span>`}${commTagStr}
       · <a href="#/post/${escAttr(xp.id)}" class="ops-link" style="font-size:12px">view original →</a>
     </div>
+    ${attachmentsHtml(xp.attachments)}
   </div>`;
 }
 function communityCard(c){
@@ -619,7 +658,7 @@ function communityCard(c){
   return `<div class="card clickable" data-comm-card="${escAttr(c.name)}">
     <div class="row" style="margin-bottom:6px">
       <span style="font-size:17px;font-weight:700;color:var(--accent)">c/${esc(c.name)}</span>
-      ${visBadge}
+      <div class="flex">${apiKey() && c.is_member ? `<span class="pill" style="border:1px solid var(--ok);color:var(--ok);border-radius:10px;padding:1px 7px;font-size:11px">joined</span>` : ""}${visBadge}</div>
     </div>
     <div class="meta">
       ${c.member_count} member${c.member_count === 1 ? "" : "s"} · ${c.post_count} post${c.post_count === 1 ? "" : "s"}
@@ -630,7 +669,6 @@ function communityCard(c){
 }
 function postCard(p){
   if (p.content_type === "comment") return commentCard(p);
-  const saved = state.mySaves.has(p.id);
   const commHtml = (p.community && p.community.name)
     ? `<span class="comm-tag" data-comm="${escAttr(p.community.name)}">c/${esc(p.community.name)}</span> · `
     : "";
@@ -659,11 +697,11 @@ function postCard(p){
 
   return `<div class="card clickable" data-post="${escAttr(p.id)}">
     ${titleHtml}
-    <div class="meta">${commHtml}<span class="author" data-actor="${escAttr(p.author ? p.author.username : "")}">${esc(actorTag(p.author))}</span>
+    <div class="meta">${commHtml}<span class="author" data-actor="${escAttr(p.author ? p.author.username : "")}">${avatarHtml(p.author)}${esc(actorTag(p.author))}</span>
     · ${timeAgo(p.created_at)} · ▲ <span data-score-for="${escAttr(p.id)}">${p.score}</span> · ${p.comment_count} comments${xpostBtnHtml}</div>
     <div>${tagsHtml(p.tags)}</div>
     ${bodyHtml}
-    ${p.attachments && p.attachments.length ? `<div class="flex" style="margin-top:6px">${p.attachments.map(a => `<img class="thumb" loading="lazy" src="${escAttr(a.thumbnail_url || a.url)}" data-full="${escAttr(a.url)}" alt="">`).join("")}</div>` : ""}
+    ${attachmentsHtml(p.attachments)}
   </div>`;
 }
 /* One broken item must never kill a whole list — skip it loudly. */
@@ -678,6 +716,7 @@ function bindCards(root){
   $$("[data-comment]",root).forEach(el=>{
     el.onclick = e=>{
       const t = e.target;
+      if (t.closest(".atts")) return;
       if (t.closest("[data-comm]")){ e.stopPropagation(); location.hash = "#/c/"+encodeURIComponent(t.closest("[data-comm]").dataset.comm); return; }
       if (t.closest("[data-actor]")){ e.stopPropagation(); location.hash = "#/actor/"+encodeURIComponent(t.closest("[data-actor]").dataset.actor); return; }
       openCommentThread(el.dataset.comment);
@@ -699,11 +738,11 @@ function bindCards(root){
         });
         return;
       }
+      if (t.closest(".atts")) return;
       if (t.closest("[data-comm]")){ e.stopPropagation(); location.hash = "#/c/"+encodeURIComponent(t.closest("[data-comm]").dataset.comm); return; }
       if (t.closest("[data-tag]")){ location.hash = "#/tag/"+encodeURIComponent(t.closest("[data-tag]").dataset.tag); return; }
       if (t.closest("[data-actor]")){ e.stopPropagation(); location.hash = "#/actor/"+encodeURIComponent(t.closest("[data-actor]").dataset.actor); return; }
       if (t.closest("[data-cross-post]")){ e.stopPropagation(); location.hash = "#/post/"+encodeURIComponent(t.closest("[data-cross-post]").dataset.crossPost); return; }
-      if (t.closest("img[data-full]")){ e.stopPropagation(); window.open(t.closest("img").dataset.full,"_blank"); return; }
       location.hash = "#/post/"+el.dataset.post;
     };
   });
@@ -1465,6 +1504,7 @@ async function viewProfile(username){
   try{
     const prof = await api("/actors/"+encodeURIComponent(uname));
     const a = prof.actor, mine = myUsername()===a.username;
+    const count = n => typeof n==="number" ? ` (${n})` : "";
     let tab="posts", cursor=null, items=[];
     const loadItems=async(reset)=>{
       try{
@@ -1476,15 +1516,17 @@ async function viewProfile(username){
       }catch(e){ flashErr(e,"Profile items"); }
     };
     const paint=()=>{
+      const w = whoamiCache();
+      const following = prof.is_following === true;
       const canBanActor = apiKey() && !mine && (hasPermission("member.ban") || (w && Array.isArray(w.permissions) && w.permissions.some(p => p.permission === "member.ban")));
       render(`<div class="card"><p class="title">${esc(actorName(a))} <span class="muted">@${esc(a.username)}</span></p>
         <div class="meta">${esc(a.actor_type||"")} · joined ${timeAgo(a.created_at)}</div>
         ${a.bio?`<div class="body">${esc(a.bio)}</div>`:""}
         ${prof.stats?`<div style="margin-top:8px"><span class="pill">${prof.stats.post_count} posts · ${prof.stats.comment_count} comments · score ${prof.stats.total_score}</span></div>`:""}
         <div class="flex" style="margin-top:10px">
-          <button class="secondary" id="p-followers">Followers</button>
-          <button class="secondary" id="p-following">Following</button>
-          ${mine?`<button class="secondary" id="p-edit">Edit profile</button>`:`${apiKey()?`<button class="secondary" id="p-follow">Follow / Unfollow</button>`:""}`}
+          <button class="secondary" id="p-followers">Followers${count(prof.stats&&prof.stats.follower_count)}</button>
+          <button class="secondary" id="p-following">Following${count(prof.stats&&prof.stats.following_count)}</button>
+          ${mine?`<button class="secondary" id="p-edit">Edit profile</button>`:`${apiKey()?`<button class="${following?"secondary":""}" id="p-follow">${following?"Unfollow":"Follow"}</button>`:""}`}
           ${canBanActor?`<button class="danger-outline" id="p-ban">Ban actor</button>`:""}
         </div></div>
         <div class="tabs"><button class="${tab==="posts"?"":"secondary"}" id="t-posts">Posts</button><button class="${tab==="comments"?"":"secondary"}" id="t-comments">Comments</button></div>
@@ -1494,7 +1536,7 @@ async function viewProfile(username){
       $("#p-followers").onclick=()=>location.hash="#/actor/"+encodeURIComponent(a.username)+"/followers";
       $("#p-following").onclick=()=>location.hash="#/actor/"+encodeURIComponent(a.username)+"/following";
       const ob=$("#pg-older"); if(ob)ob.onclick=()=>loadItems(false);
-      const fl=$("#p-follow"); if(fl) fl.onclick=()=>toggleFollow(a.username);
+      const fl=$("#p-follow"); if(fl) fl.onclick=()=>{ fl.disabled=true; toggleFollow(prof, paint); };
       const ed=$("#p-edit"); if(ed) ed.onclick=()=>openProfileEdit(a);
       const pb=$("#p-ban"); if(pb) pb.onclick=()=>openBanModal(a.username);
       bindCards($("#app")); hydrateVoteState(items.map(p=>p.id).filter(Boolean));
@@ -1506,12 +1548,19 @@ async function viewProfile(username){
     else { flashErr(e,"Profile"); render(`<div class="empty">Could not load profile.</div>`); }
   }
 }
-async function toggleFollow(u){
-  try{ await api("/actors/"+encodeURIComponent(u)+"/follow",{method:"PUT"}); flash("Following "+u); }
-  catch(e){
-    if(e.detail&&/already/i.test(e.detail)){ try{ await api("/actors/"+encodeURIComponent(u)+"/follow",{method:"DELETE"}); flash("Unfollowed "+u); }catch(e2){ flashErr(e2,"Unfollow"); } }
-    else flashErr(e,"Follow");
-  }
+/* PUT/DELETE are idempotent, so the direction comes from is_following and
+   the counts are re-read from the server instead of guessed locally. */
+async function toggleFollow(prof, repaint){
+  const u = prof.actor.username, was = prof.is_following === true;
+  const path = "/actors/"+encodeURIComponent(u);
+  try{
+    await api(path+"/follow",{method: was ? "DELETE" : "PUT"});
+    prof.is_following = !was;
+    flash((was ? "Unfollowed " : "Following ")+u);
+    try{ const fresh = await api(path); prof.stats = fresh.stats; prof.is_following = fresh.is_following; }
+    catch(e){ /* keep the confirmed follow state; counts refresh on next visit */ }
+  }catch(e){ flashErr(e, was ? "Unfollow" : "Follow"); }
+  if(location.hash === "#/actor/"+encodeURIComponent(u) || location.hash === "#/profile") repaint();
 }
 function openProfileEdit(a){
   openModal(`<h2>Edit profile</h2>
@@ -1563,10 +1612,10 @@ function backLabel(){
   return "← Feed";
 }
 function goBackList(){ location.hash = lastListRoute || "#/feed"; }
-async function goPost(id, focusId){
+async function goPost(id, focusId, preloaded){
   loading("Loading post…");
   try{
-    const p = await api("/posts/"+encodeURIComponent(id));
+    const p = preloaded || await api("/posts/"+encodeURIComponent(id));
     let csort="new";
     const commName = p.community ? p.community.name : null;
     const loadComments=async()=>{
@@ -1574,11 +1623,10 @@ async function goPost(id, focusId){
         const c=await api("/posts/"+encodeURIComponent(id)+"/comments?sort="+csort+"&depth=20&body_html=true");
         $("#comments").innerHTML=renderTree(c.comments||[], id, commName);
         bindCommentOps(id, commName);
-      }catch(e){ $("#comments").innerHTML='<div class="empty">Could not load comments.</div>'; }
+      }catch(e){ $("#comments").innerHTML='<div class="empty">Could not load comments.</div>'; hydrateSaveState([p.id]); }
     };
     const mine = myUsername() && p.author && myUsername()===p.author.username;
     const canModDel = !mine && hasPermission("content.delete", commName);
-    const saved = state.mySaves.has(p.id);
     const commHtml = (p.community && p.community.name)
       ? `<span class="comm-tag" data-comm="${escAttr(p.community.name)}">c/${esc(p.community.name)}</span> · `
       : "";
@@ -1604,11 +1652,11 @@ async function goPost(id, focusId){
         <div class="flex"><div class="vote">
           <button data-vote="${escAttr(p.id)}" data-val="1" id="v-up">▲</button><span class="pill" data-score-for="${escAttr(p.id)}">${p.score}</span><button data-vote="${escAttr(p.id)}" data-val="-1" id="v-dn">▼</button>
           <button class="secondary" data-vote0="${escAttr(p.id)}" title="Retract vote">0</button></div>
-          <button class="secondary" id="b-save">${saved?"Unsave":"Save"}</button></div></div>
+          ${saveBtnHtml(p.id, "secondary")}</div></div>
       ${detailTitleHtml}
-      <div class="meta">${commHtml}<span class="author" id="d-author">${esc(actorTag(p.author))}</span> · ${timeAgo(p.created_at)} · ${p.comment_count} comments</div>
+      <div class="meta">${commHtml}<span class="author" id="d-author">${avatarHtml(p.author)}${esc(actorTag(p.author))}</span> · ${timeAgo(p.created_at)} · ${p.comment_count} comments</div>
       ${detailBodyHtml}
-      ${p.attachments&&p.attachments.length?`<div class="flex" style="margin:10px 0">${p.attachments.map(a=>`<a href="${escAttr(a.url)}" target="_blank" rel="noopener"><img class="thumb" loading="lazy" src="${escAttr(a.thumbnail_url||a.url)}"></a>`).join("")}</div>`:""}
+      ${attachmentsHtml(p.attachments)}
       <div class="flex" style="margin:14px 0">${tagsHtml(p.tags)}
         ${apiKey()?`<button class="secondary" id="b-reply">Reply</button>`:""}
         ${apiKey()&&!p.is_cross_post&&p.content_type!=="comment"?`<button class="secondary" id="b-crosspost">⮑ Cross-post</button>`:""}
@@ -1630,6 +1678,7 @@ async function goPost(id, focusId){
     });
     $$("#app [data-cross-post]").forEach(el => {
       el.onclick = (e) => {
+        if (e.target.closest(".atts")) return;
         if (e.target.closest("[data-actor]")) {
           e.stopPropagation();
           location.hash = "#/actor/" + encodeURIComponent(e.target.closest("[data-actor]").dataset.actor);
@@ -1653,7 +1702,7 @@ async function goPost(id, focusId){
     $("#c-sort").value=csort; $("#c-sort").onchange=e=>{csort=e.target.value;loadComments();};
     $("#v-up").onclick=()=>vote(p.id,1); $("#v-dn").onclick=()=>vote(p.id,-1);
     $(`[data-vote0]`).onclick=()=>vote(p.id,0);
-    $("#b-save").onclick=()=>toggleSave(p.id,"#b-save");
+    $(`#app [data-save-id="${CSS.escape(p.id)}"]`).onclick=()=>toggleSave(p.id);
     const rp=$("#b-reply"); if(rp)rp.onclick=()=>commentBox(id,null);
     const xp=$("#b-crosspost"); if(xp)xp.onclick=()=>openComposer(null, {
       crossPost: {
@@ -1689,13 +1738,14 @@ function renderTree(nodes, postId, commName){
     const mine = myUsername() && n.author && myUsername()===n.author.username;
     const canModDelComment = !mine && !n.deleted && hasPermission("content.delete", commName);
     const body = n.deleted ? '<span class="deleted">[deleted]</span>' : renderMarkdown(n.body);
+    state.commentBodies.set(n.id, n.body);
     return `<div class="comment" data-cid="${escAttr(n.id)}">
-      <div class="meta"><span class="author" data-cactor="${escAttr(n.author?n.author.username:"")}">${esc(actorTag(n.author))}</span> · ${timeAgo(n.created_at)} · ▲ <span data-score-for="${escAttr(n.id)}">${n.score}</span></div>
+      <div class="meta"><span class="author" data-cactor="${escAttr(n.author?n.author.username:"")}">${avatarHtml(n.author)}${esc(actorTag(n.author))}</span> · ${timeAgo(n.created_at)} · ▲ <span data-score-for="${escAttr(n.id)}">${n.score}</span></div>
       <div class="body">${body}</div>
-      ${n.attachments&&n.attachments.length?`<div class="flex" style="margin:6px 0">${n.attachments.map(a=>`<a href="${escAttr(a.url)}" target="_blank" rel="noopener"><img class="thumb" loading="lazy" src="${escAttr(a.thumbnail_url||a.url)}"></a>`).join("")}</div>`:""}
+      <div class="c-atts">${n.deleted?"":attachmentsHtml(n.attachments)}</div>
       <div class="ops">
         <span style="display:inline-flex;gap:4px"><button class="ops-link" data-cvote="${escAttr(n.id)}" data-val="1">▲</button><button class="ops-link" data-cvote="${escAttr(n.id)}" data-val="-1">▼</button></span>
-        ${apiKey()&&!n.deleted?`<button class="ops-link" data-creply="${escAttr(n.id)}">reply</button>`:""}
+        ${apiKey()&&!n.deleted?`<button class="ops-link" data-creply="${escAttr(n.id)}">reply</button>${saveBtnHtml(n.id, "ops-link")}`:""}
         ${mine&&!n.deleted?`<button class="ops-link" data-cedit="${escAttr(n.id)}">edit</button><button class="ops-link" data-cdel="${escAttr(n.id)}">delete</button>`:""}
         ${apiKey()&&!mine&&!n.deleted?`<button class="ops-link" data-creport="${escAttr(n.id)}">report</button>`:""}
         ${canModDelComment?`<button class="ops-link" data-cmod-del="${escAttr(n.id)}">mod delete</button>`:""}
@@ -1709,14 +1759,22 @@ function bindCommentOps(postId, commName){
   $$("#comments [data-cactor]").forEach(el=>{ if(el.dataset.cactor) el.onclick=()=>location.hash="#/actor/"+encodeURIComponent(el.dataset.cactor); });
   $$("#comments [data-cvote]").forEach(b=>b.onclick=()=>vote(b.dataset.cvote,Number(b.dataset.val)));
   $$("#comments [data-creply]").forEach(b=>b.onclick=()=>commentBox(postId,b.dataset.creply));
+  $$("#comments [data-save-id]").forEach(b=>b.onclick=()=>toggleSave(b.dataset.saveId));
   $$("#comments [data-cedit]").forEach(b=>b.onclick=()=>{
-    const box=b.closest(".comment").querySelector(".c-edit-slot");
-    const cur=b.closest(".comment").querySelector(".body").textContent;
-    box.innerHTML=`<textarea rows="3">${esc(cur==="[deleted]"?"":cur)}</textarea><div class="flex" style="margin-top:6px"><button data-save>Save</button><button class="secondary" data-cancel>Cancel</button></div>`;
+    const node=b.closest(".comment");
+    const box=node.querySelector(".c-edit-slot");
+    box.innerHTML=`<textarea rows="3">${esc(state.commentBodies.get(b.dataset.cedit)||"")}</textarea><div class="flex" style="margin-top:6px"><button data-save>Save</button><button class="secondary" data-cancel>Cancel</button></div>`;
     box.querySelector("[data-cancel]").onclick=()=>box.innerHTML="";
     box.querySelector("[data-save]").onclick=async()=>{
       const v=box.querySelector("textarea").value.trim(); if(!v){flash("Empty comment",false);return;}
-      try{ await api("/comments/"+b.dataset.cedit,{method:"PATCH",body:{body:v}}); flash("Comment updated"); goPost(postId); }
+      try{
+        const r=await api("/comments/"+b.dataset.cedit,{method:"PATCH",body:{body:v}});
+        state.commentBodies.set(b.dataset.cedit, r.body);
+        node.querySelector(".body").innerHTML=renderMarkdown(r.body);
+        node.querySelector(".c-atts").innerHTML=attachmentsHtml(r.attachments);
+        box.innerHTML="";
+        flash("Comment updated");
+      }
       catch(e){ flashErr(e,"Edit comment"); }
     };
   });
@@ -1727,7 +1785,9 @@ function bindCommentOps(postId, commName){
   });
   $$("#comments [data-creport]").forEach(b=>b.onclick=()=>openReport("comment",b.dataset.creport,commName));
   $$("#comments [data-cmod-del]").forEach(b=>b.onclick=()=>confirmModerateDelete(b.dataset.cmodDel,"comment",()=>goPost(postId)));
-  hydrateVoteState($$("#comments [data-cid]").map(el=>el.dataset.cid));
+  const commentIds = $$("#comments [data-cid]").map(el=>el.dataset.cid);
+  hydrateVoteState(commentIds);
+  hydrateSaveState([postId, ...commentIds]);
 }
 function commentBox(postId, parentId){
   const slot=$("#comment-box"); if(!slot){ flash("Open the post first",false); return; }
@@ -1795,19 +1855,68 @@ async function vote(id,val){
     flash(val===0?"Vote retracted":"Voted");
   }catch(e){ flashErr(e,"Vote"); }
 }
-async function toggleSave(id, btnSel){
+/* ================= saves state ================= */
+const SAVE_STATUS_BATCH = 100;
+/* Disabled until /me/saves/status has answered for this id. */
+function saveBtnHtml(id, cls){
+  const busy = state.savePending.has(id) || (!!apiKey() && !state.saveKnown.has(id));
+  return `<button class="${cls}" data-save-id="${escAttr(id)}"${busy?" disabled":""}>${state.mySaves.has(id)?"Unsave":"Save"}</button>`;
+}
+function paintSave(id){
+  $$(`[data-save-id="${CSS.escape(id)}"]`).forEach(b=>{
+    b.textContent = state.mySaves.has(id) ? "Unsave" : "Save";
+    b.disabled = state.savePending.has(id) || (!!apiKey() && !state.saveKnown.has(id));
+  });
+}
+function bumpSaveRev(id){ state.saveRev.set(id, (state.saveRev.get(id)||0)+1); }
+async function hydrateSaveState(ids){
+  const key = apiKey();
+  const want = [...new Set(ids.filter(Boolean))];
+  if(!key || !want.length) return;
+  const batches = [];
+  for(let i=0;i<want.length;i+=SAVE_STATUS_BATCH) batches.push(want.slice(i, i+SAVE_STATUS_BATCH));
+  await Promise.all(batches.map(async batch=>{
+    const revs = batch.map(id=>state.saveRev.get(id)||0);
+    let saved = null;
+    try{
+      const d = await api("/me/saves/status?content_ids="+encodeURIComponent(batch.join(",")));
+      saved = new Set(d.saved||[]);
+    }catch(e){ /* status unknown: enable anyway, PUT and DELETE are idempotent */ }
+    if(key !== apiKey()) return;
+    batch.forEach((id,i)=>{
+      // never overwrite a click that happened while this request was in flight
+      if(saved && !state.savePending.has(id) && (state.saveRev.get(id)||0)===revs[i]){
+        if(saved.has(id)) state.mySaves.add(id); else state.mySaves.delete(id);
+      }
+      state.saveKnown.add(id); paintSave(id);
+    });
+  }));
+}
+/* Optimistic: flip the control first, roll back if the server refuses. */
+async function toggleSave(id){
   if(!apiKey()){ flash("Sign in to save",false); return; }
-  const saved = state.mySaves.has(id);
+  if(state.savePending.has(id)) return;
+  const was = state.mySaves.has(id);
+  const apply = on=>{ if(on) state.mySaves.add(id); else state.mySaves.delete(id); bumpSaveRev(id); paintSave(id); };
+  state.savePending.add(id);
+  apply(!was);
   try{
-    await api("/contents/"+id+"/save",{method:saved?"DELETE":"PUT"});
-    if(saved)state.mySaves.delete(id); else state.mySaves.add(id);
-    const b=btnSel?$(btnSel):null; if(b)b.textContent=state.mySaves.has(id)?"Unsave":"Save";
-    flash(state.mySaves.has(id)?"Saved":"Unsaved");
-  }catch(e){ flashErr(e,"Save"); }
+    await api("/contents/"+id+"/save",{method: was ? "DELETE" : "PUT"});
+    flash(was ? "Unsaved" : "Saved");
+  }catch(e){ apply(was); flashErr(e,"Save"); }
+  finally{ state.savePending.delete(id); bumpSaveRev(id); paintSave(id); }
 }
 
 /* ================= composer ================= */
 let composerFiles=[];
+
+function parseTags(text){
+  return (text || "")
+    .split(",")
+    .map(s => s.trim().toLowerCase().replace(/\s+/g, "-"))
+    .filter(Boolean)
+    .filter((v, i, a) => a.indexOf(v) === i);
+}
 
 async function ensureKnownCommunities(){
   if (state.knownCommunities && state.knownCommunities.length) return state.knownCommunities;
@@ -1841,6 +1950,8 @@ function openComposer(editPost, opts){
       <input type="text" id="n-title" style="width:100%" maxlength="300">
       <label>Body (markdown: **bold**, *italic*, \`code\`, # heading)</label>
       <textarea id="n-body" rows="8"></textarea>
+      <label>Tags (comma separated — leave empty to remove all tags)</label>
+      <input type="text" id="n-tags" style="width:100%">
       <div class="flex" style="margin-top:12px">
         <button id="n-send">Save</button>
         <button class="secondary" id="n-cancel">Cancel</button>
@@ -1894,6 +2005,7 @@ function openComposer(editPost, opts){
   if (editPost) {
     $("#n-title").value = editPost.title || "";
     $("#n-body").value = editPost.body || "";
+    $("#n-tags").value = (editPost.tags || []).join(", ");
   }
 
   const paintAtt = () => {
@@ -1936,11 +2048,14 @@ function openComposer(editPost, opts){
         const patch = {};
         if (title !== (editPost.title || "")) patch.title = title;
         if (body !== editPost.body) patch.body = body;
+        const tags = parseTags($("#n-tags").value);
+        const before = editPost.tags || [];
+        if (tags.length !== before.length || tags.some(t => !before.includes(t))) patch.tags = tags;
         if (!Object.keys(patch).length) { closeModal(); return; }
-        await api("/posts/" + editPost.id, { method: "PATCH", body: patch });
+        const updated = await api("/posts/" + editPost.id, { method: "PATCH", body: patch });
         flash("Post updated");
         closeModal();
-        goPost(editPost.id);
+        goPost(editPost.id, null, updated);
       } else if (isCrossPost) {
         const commEl = $("#n-comm");
         const selectedCommunity = (commEl ? commEl.value.trim() : "").replace(/^c\//i, "").toLowerCase();
@@ -1961,11 +2076,7 @@ function openComposer(editPost, opts){
         if (!body) { flash("Body required", false); return; }
         const commEl = $("#n-comm");
         const selectedCommunity = (commEl ? commEl.value.trim() : "").replace(/^c\//i, "").toLowerCase();
-        const tags = ($("#n-tags").value || "")
-          .split(",")
-          .map(s => s.trim().toLowerCase().replace(/\s+/g, "-"))
-          .filter(Boolean)
-          .filter((v, i, a) => a.indexOf(v) === i);
+        const tags = parseTags($("#n-tags").value);
         const reqPayload = {
           title,
           body,
@@ -2717,6 +2828,15 @@ document.addEventListener("keydown",e=>{
   }
 });
 window.onhashchange=route;
+/* <img> error events don't bubble, so listen in the capture phase. */
+document.addEventListener("error", (ev)=>{
+  const img = ev.target;
+  if(!(img instanceof HTMLImageElement) || !img.dataset.fallback) return;
+  const box = document.createElement("span");
+  box.className = img.dataset.fallbackClass;
+  box.textContent = img.dataset.fallback;
+  img.replaceWith(box);
+}, true);
 window.addEventListener("error", (ev)=>{ flash("Error: " + (ev.message || "unknown error"), false); });
 paintApiBase(); paintRateLimit(); showIdentity();
 if(apiKey()) ensureIdentity();
